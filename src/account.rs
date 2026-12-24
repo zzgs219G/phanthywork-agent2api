@@ -1,5 +1,6 @@
 //! 账号：登录入账、凭证续期、对外视图。
 
+use agent2api_wasm_sdk::state::{self as state, Scope};
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 
 use crate::api::{self, BASE, CLIENT_ID, SCOPE};
@@ -7,6 +8,8 @@ use crate::device;
 use crate::util::{form_encode, pick_num, pick_str, tail};
 
 pub const REFRESH_LEAD_MS: i64 = 60_000;
+/// 一次性刷新凭据的预约键：续期成功保存前不重用同一 refresh_token。
+const REFRESH_GUARD_KEY: &str = "credential-refresh";
 
 pub fn view(secret: &Value) -> Value {
     let name = pick_str(secret, &["displayName", "email", "name"]);
@@ -199,7 +202,14 @@ pub fn exchange_refresh(
     let bytes = api::decode(&headers, response.bytes(1024 * 1024).unwrap_or_default())?;
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if !(200..300).contains(&status) {
-        return Err(api::redacted(api::http_error(status, &value), &json!({ "refreshToken": refresh })));
+        let error = api::redacted(api::http_error(status, &value), &json!({ "refreshToken": refresh }));
+        // 上游明确判定刷新凭据失效：映射成网关认识的「需要重新登录」码，
+        // 避免后台把死票当成可重试的普通失败每轮重刷。
+        if is_refresh_token_rejected(status, &error) {
+            return Err(Error::http(401, "Phanthy 刷新凭据已失效，请重新登录该账号")
+                .with_code("refresh_token_expired"));
+        }
+        return Err(error);
     }
     let access = pick_str(&value, &["access_token", "accessToken"]);
     if access.is_empty() {
@@ -228,6 +238,30 @@ pub fn exchange_refresh(
         "secret": secret,
         "desktop": false
     }))
+}
+
+/// 上游是否明确拒绝了这个 refresh_token（OAuth 的 invalid_grant）。
+/// 只有明确的凭据失效才算「已确认死亡」；网络错误 / 5xx / 429 都不算。
+fn is_refresh_token_rejected(status: u16, error: &Error) -> bool {
+    if status != 400 && status != 401 {
+        return false;
+    }
+    let code = error.code.as_deref().unwrap_or("");
+    if matches!(code, "invalid_grant" | "invalid_refresh_token" | "refresh_token_invalidated" | "refresh_token_reused") {
+        return true;
+    }
+    let text = error.message.to_ascii_lowercase();
+    text.contains("invalid_grant") || text.contains("refresh token is invalid") || text.contains("refresh token is expired")
+}
+
+/// 清掉预约记录：仅在上游明确判定凭据失效时调用（票已死，不必再保留「未确认」）。
+fn clear_refresh_guard() -> Result<()> {
+    let snapshot = state::get(Scope::Account, REFRESH_GUARD_KEY, 1)?;
+    if snapshot.value.is_null() {
+        return Ok(());
+    }
+    state::compare_exchange(Scope::Account, REFRESH_GUARD_KEY, 1, snapshot.revision, Value::Null, 0)?;
+    Ok(())
 }
 
 pub fn apply_profile(secret: &mut Value, profile: &Value) {
@@ -268,7 +302,20 @@ pub fn ensure(force: bool) -> Result<String> {
         .filter(|text| !text.is_empty())
         .ok_or_else(|| Error::http(401, "账号缺少 refresh_token，请重新登录").with_code("login_required"))?
         .to_string();
-    let mut fresh = exchange_refresh(&refresh, "", &api::base(&secret), secret["device"].as_object().map(|_| &secret["device"]), None)?;
+    // 续期预约：发请求前登记旧票的 stamp。成功保存新 secret 后才 complete()；
+    // 网络超时 / 断连 / 5xx 等「不知道上游有没有处理」的失败保留预约，下次直接
+    // 报 refresh_result_unconfirmed，不再拿可能已被轮换作废的旧票反复换。
+    let reservation = sdk::refresh_guard::Reservation::acquire(REFRESH_GUARD_KEY, &refresh)?;
+    let mut fresh = match exchange_refresh(&refresh, "", &api::base(&secret), secret["device"].as_object().map(|_| &secret["device"]), None) {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            if error.code.as_deref() == Some("refresh_token_expired") {
+                // 上游明确说票已失效：清掉预约，让错误归类为需要重新登录。
+                let _ = clear_refresh_guard();
+            }
+            return Err(error);
+        }
+    };
     let mut next = fresh["secret"].clone();
     // 保留原设备档案，避免续期后指纹漂移。
     if secret["device"].is_object() && next["device"].as_object().map(|object| object.is_empty()).unwrap_or(true) {
@@ -288,6 +335,8 @@ pub fn ensure(force: bool) -> Result<String> {
     if updated["updated"] != true {
         return Err(Error::http(409, "账号在续期期间已变化，请重试").with_code("account_changed"));
     }
+    // 新 secret 已落库，此时才算「续期结果已确认」，释放预约。
+    reservation.complete()?;
     fresh = next;
     Ok(fresh["accessToken"].as_str().unwrap_or("").to_string())
 }
@@ -302,5 +351,30 @@ pub fn expiring(params: &Value) -> bool {
     let Ok(record) = sdk::account() else { return false };
     let expires = record["secret"]["expiresAt"].as_i64().unwrap_or(0);
     let lead = sdk::expiring_lead(params, REFRESH_LEAD_MS);
-    expires > 0 && expires - sdk::now() <= lead
+    if expires <= 0 || expires - sdk::now() > lead {
+        return false;
+    }
+    // 上次续期结果未确认的账号不再进入自动刷新，避免每轮拿旧票重刷。
+    let refresh = record["secret"]["refreshToken"].as_str().unwrap_or("");
+    matches!(sdk::refresh_guard::available(REFRESH_GUARD_KEY, refresh), Ok(true))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_grant_maps_to_refresh_token_expired() {
+        let err = Error::http(400, "Phanthy 上游错误（HTTP 400）：Refresh token is invalid or expired.")
+            .with_code("invalid_grant");
+        assert!(is_refresh_token_rejected(400, &err));
+        assert!(is_refresh_token_rejected(401, &Error::new("invalid_grant")));
+    }
+
+    #[test]
+    fn network_and_server_errors_are_not_token_rejection() {
+        assert!(!is_refresh_token_rejected(500, &Error::http(500, "invalid_grant")));
+        assert!(!is_refresh_token_rejected(429, &Error::http(429, "invalid_grant")));
+        let timeout = Error::new("error sending request for url (https://code.phanthy.com/oauth/token)");
+        assert!(!is_refresh_token_rejected(0, &timeout));
+    }
 }

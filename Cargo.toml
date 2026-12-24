@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-wasm-phanthy"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 license = "MIT"
 description = "Agent2API provider plugin: PhanthyWork (OAuth paste login, desktop inference signing, check-in, wallet usage)"

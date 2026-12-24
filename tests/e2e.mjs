@@ -418,6 +418,52 @@ console.log("== conversation（/v1/messages 流式 + 会话复用）");
   mockB.kill();
 }
 
+console.log("== refresh_guard（一次性刷新凭据未确认不重用 / invalid_grant 归类）");
+{
+  // 上一段切账号把 baseUrl 指到了已停的 mock B，这里切回主 mock。
+  host.state.account.secret.baseUrl = BASE;
+  host.state.account.secret.device = {};
+  const control = (body) => curl({
+    method: "POST",
+    url: `${BASE}/__control`,
+    headers: { "content-type": "application/json" },
+    body: Buffer.from(JSON.stringify(body)).toString("base64"),
+  });
+  // 1) 成功续期：拿到新 refresh_token，预约释放，再次刷新可用。
+  host.state.account.secret.expiresAt = 0;
+  host.state.account.secret.refreshToken = "rt_guard_1";
+  const ok1 = host.call("token.refresh");
+  check("首次续期成功", !ok1.error && typeof ok1.result === "string" && ok1.result.length > 0 && ok1.result !== "at_test_123", JSON.stringify(ok1).slice(0, 200));
+  check("续期后本地 refresh_token 已更新", host.state.account.secret.refreshToken === "rt_next_456", String(host.state.account.secret.refreshToken));
+  const ok2 = host.call("token.refresh");
+  check("续期后可再次续期", !ok2.error, JSON.stringify(ok2).slice(0, 200));
+
+  // 2) 结果未确认（上游 5xx / 断连）：保留预约，下一次刷新被拦，不重复消耗旧票。
+  host.state.account.secret.refreshToken = "rt_guard_2";
+  host.state.account.secret.expiresAt = 0;
+  control({ refreshMode: "error500" });
+  const fail = host.call("token.refresh");
+  check("上游 5xx 时续期报错", Boolean(fail.error), JSON.stringify(fail).slice(0, 200));
+  control({ refreshMode: "ok" });
+  const blocked = host.call("token.refresh");
+  check("未确认后再次续期被拦（refresh_result_unconfirmed）", blocked.error?.code === "refresh_result_unconfirmed", JSON.stringify(blocked).slice(0, 240));
+  check("未确认后 expiring 不再要求自动刷新", host.call("token.expiring", { minLeadMs: 600000 }).result === false, JSON.stringify(host.call("token.expiring", { minLeadMs: 600000 })));
+
+  // 3) 上游明确 invalid_grant：映射成 refresh_token_expired 并释放预约。
+  host.state.account.secret.refreshToken = "rt_guard_3";
+  host.state.account.secret.expiresAt = Date.now() + 30_000; // 仍在临期窗口内
+  control({ refreshMode: "invalid_grant" });
+  const dead = host.call("token.refresh");
+  check("invalid_grant 映射为 refresh_token_expired", dead.error?.code === "refresh_token_expired", JSON.stringify(dead).slice(0, 240));
+  control({ refreshMode: "ok" });
+  const afterDead = host.call("token.expiring", { minLeadMs: 600000 });
+  check("凭据失效后 expiring 仍按临期报告", afterDead.result === true, JSON.stringify(afterDead));
+  // 重新登录（新 refresh_token）后恢复正常。
+  host.state.account.secret.refreshToken = "rt_guard_4";
+  const recovered = host.call("token.refresh");
+  check("换新 refresh_token 后可续期", !recovered.error, JSON.stringify(recovered).slice(0, 200));
+}
+
 function callsOf(state) {
   return state.chatCalls || [];
 }

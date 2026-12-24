@@ -2,7 +2,7 @@
   "id": "agent2api-wasm-phanthy",
   "name": "PhanthyWork",
   "description": "接入 code.phanthy.com：OAuth 授权码粘贴登录或粘贴 refresh_token，自动续期；数据面、伴随上报对齐 PhanthyWork 桌面客户端 2.56.2（sidecar Bun/1.3.14、desktop-inference-v2 证明、usage/requests 与 task_quality 上报），对话面使用新版 phanthy-codeo 0.2.22 内核协议；支持 windows-x64 / macos-arm64（默认）/ macos-x64 三套客户端画像、已有账号同 installationId 重注册切换与失败回滚；对话前校验 task_quality POST 成功才发起 /v1/messages，会话按账号/设备/画像隔离；支持模型目录、积分胶囊余额与逐份积分明细（含到期时间）、套餐额度与每日签到；转发前清洗注入提示词中的模型/厂商/当前模型身份提醒。",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "protocol": 1,
   "license": "MIT",
   "providers": [

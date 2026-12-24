@@ -40,6 +40,7 @@ const state = {
   taskQualityRejected: 0,
   failTaskQuality: false,
   failRegister: false,
+  refreshMode: "ok",
   registrations: [],
   currentPlatform: null,
   feedbackChecked: 0,
@@ -223,9 +224,16 @@ const server = http.createServer(async (req, res) => {
     if (path === "/__control") {
       if (typeof body.failTaskQuality === "boolean") state.failTaskQuality = body.failTaskQuality;
       if (typeof body.failRegister === "boolean") state.failRegister = body.failRegister;
-      return json(res, 200, { failTaskQuality: state.failTaskQuality, failRegister: state.failRegister });
+      if (typeof body.refreshMode === "string") state.refreshMode = body.refreshMode;
+      return json(res, 200, { failTaskQuality: state.failTaskQuality, failRegister: state.failRegister, refreshMode: state.refreshMode });
     }
     if (path === "/oauth/token") {
+      if (state.refreshMode === "invalid_grant") {
+        return json(res, 400, { error: { code: "invalid_grant", message: "Refresh token is invalid or expired." } });
+      }
+      if (state.refreshMode === "error500") {
+        return json(res, 500, { error: { message: "simulated upstream failure" } });
+      }
       return json(res, 200, { access_token: accessJwt(), refresh_token: "rt_next_456", expires_in: 1800, token_type: "Bearer" });
     }
     if (path === "/api/oauth/profile") {

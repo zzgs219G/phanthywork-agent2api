@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.12
+
+- 凭证续期加固（对应「刷新超时后账号掉线」）：`ensure()` 改用 SDK 的 `refresh_guard::Reservation` 预约一次性刷新凭据——发请求前登记旧 `refresh_token` 的 stamp，成功保存新 secret 后才释放；网络超时 / 断连 / 5xx 等「结果未确认」的失败保留预约，下次直接报 `refresh_result_unconfirmed`，不再拿可能已被上游轮换作废的旧票反复换。
+- 上游明确返回 `invalid_grant`（`Refresh token is invalid or expired.` 等）时映射为 `refresh_token_expired` 并清除预约，网关会据此打上「需要重新登录」标记、停止后台每轮重报；重新登录换新 refresh_token 后自动恢复。
+- `token.expiring` 增加 `refresh_guard::available` 判断：上次续期结果未确认的账号不再进入自动刷新。
+- 单测与 E2E 覆盖：5xx 未确认 → 再次刷新被拦；`invalid_grant` → `refresh_token_expired`；换新票恢复。
+
 ## 0.1.11
 
 - 修复 Anthropic → Chat 用量换算：`prompt_tokens` 改为 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`（此前直接把不含缓存的 `input_tokens` 当全量，报表只看到未命中缓存的那几百 token）；`prompt_tokens_details.cached_tokens` 取 `cache_read_input_tokens`，不再被 clamp 成与 `prompt_tokens` 同值。
