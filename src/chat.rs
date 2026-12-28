@@ -33,7 +33,13 @@ pub fn conversation(params: &Value) -> Result<Value> {
         return Err(Error::http(400, "缺少 model"));
     }
     // 宿主/第三方 Agent 会注入「You are Claude Code」「当前使用模型：…」等身份提醒；
-    // 与 Phanthy 官方模型不一致时容易被上游风控识别，发送前统一清洗。
+    // 与 Phanthy 官方模型不一致时容易被上游风控识别，消息层统一清洗。
+    // 所有宿主的 system 一律在转发前替换为官方 phanthy-codeo 模板。
+    let official_context = crate::official::RequestContext::from_request(
+        &body,
+        sdk::now(),
+        &device::runtime_platform(),
+    );
     crate::sanitize::sanitize_request_body(&mut body);
     let mut token = crate::account::ensure(false)?;
     let record = sdk::account()?;
@@ -56,7 +62,15 @@ pub fn conversation(params: &Value) -> Result<Value> {
     let turn_id = random_uuid()?;
     let submitted_at_ms = sdk::now();
 
-    let signal = attempt(&secret, &mut token, &inference, &body, &model, &codeo_session)?;
+    let signal = attempt(
+        &secret,
+        &mut token,
+        &inference,
+        &body,
+        &model,
+        &codeo_session,
+        &official_context,
+    )?;
     let completed_at_ms = sdk::now();
 
     companion::report_turn(
@@ -216,10 +230,11 @@ fn attempt(
     source: &Value,
     model: &str,
     codeo_session: &str,
+    official_context: &crate::official::RequestContext,
 ) -> Result<TurnSignal> {
     let mut retried_auth = false;
     loop {
-        let request_body = build_body(source, model, codeo_session)?;
+        let request_body = build_body(source, model, codeo_session, official_context)?;
         let text = request_body.to_string();
         let phanthy_request = random_uuid()?;
         let mut headers = device::chat_headers(&secret["device"], access.as_str(), codeo_session);
@@ -287,8 +302,14 @@ fn attempt(
 /// - `thinking: {"type":"adaptive"}` + `output_config: {"effort": ...}`（新版不再带 display/context_management/metadata）；
 /// - system 与 messages 转为 AI SDK Anthropic 的 block 数组，并按内核 `N8l` 规则给
 ///   前两条 system / 最后两条非 system 消息加 `cache_control: {"type":"ephemeral"}`；
+/// - 所有宿主请求在转换后把 system 覆盖为官方 `phanthy-codeo` 模板（动态模型/环境/日期）；
 /// - 有工具时默认 `tool_choice: {"type":"auto"}`。
-fn build_body(source: &Value, model: &str, _codeo_session: &str) -> Result<Value> {
+fn build_body(
+    source: &Value,
+    model: &str,
+    _codeo_session: &str,
+    official_context: &crate::official::RequestContext,
+) -> Result<Value> {
     let mut body = sdk::protocol::request("anthropic", source, model)?;
     if !body.is_object() {
         return Err(Error::http(400, "对话负载转换失败"));
@@ -307,6 +328,7 @@ fn build_body(source: &Value, model: &str, _codeo_session: &str) -> Result<Value
             }
         }
     }
+    crate::official::inject_official_system(&mut body, model, official_context);
     normalize_system(&mut body);
     normalize_messages(&mut body);
     if body["tools"].as_array().is_some_and(|tools| !tools.is_empty()) {

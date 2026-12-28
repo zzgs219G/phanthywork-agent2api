@@ -96,7 +96,7 @@ pub fn iso8601_ms(ms: i64) -> String {
 }
 
 /// Howard Hinnant 的 civil_from_days。
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;

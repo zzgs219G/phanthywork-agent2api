@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.12（本 fork 独有）
+
+- 凭证续期加固（刷新超时后账号掉线）：`ensure()` 用 SDK `refresh_guard::Reservation` 预约一次性刷新凭据，超时/断连/5xx 等未确认失败不再重复消耗旧票，报 `refresh_result_unconfirmed`；上游明确 `invalid_grant` 映射为 `refresh_token_expired` 并打「需要重新登录」；`token.expiring` 增加预约判断。
+- 未提上游 PR。
+
+## 0.1.11（本 fork 独有，对应上游 PR #4 未合并）
+
+- 修复 Anthropic → Chat 用量换算：`prompt_tokens = input + cache_read + cache_creation`，`cached_tokens = cache_read`，修复 OpenCode 上下文数字乱跳 / `prompt == cached`。
+
 ## 0.1.12
 
 - 凭证续期加固（对应「刷新超时后账号掉线」）：`ensure()` 改用 SDK 的 `refresh_guard::Reservation` 预约一次性刷新凭据——发请求前登记旧 `refresh_token` 的 stamp，成功保存新 secret 后才释放；网络超时 / 断连 / 5xx 等「结果未确认」的失败保留预约，下次直接报 `refresh_result_unconfirmed`，不再拿可能已被上游轮换作废的旧票反复换。
@@ -12,6 +21,34 @@
 - 修复 Anthropic → Chat 用量换算：`prompt_tokens` 改为 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`（此前直接把不含缓存的 `input_tokens` 当全量，报表只看到未命中缓存的那几百 token）；`prompt_tokens_details.cached_tokens` 取 `cache_read_input_tokens`，不再被 clamp 成与 `prompt_tokens` 同值。
 - 影响：OpenCode 等客户端拿到的上下文用量、网关请求日志的缓存命中率与花费估算恢复为真实值（例：input 751 + cache_read 72320 → prompt 73071，cached 72320）。
 - mock / E2E 改为带缓存命中的 Anthropic usage 形态并新增断言，全部通过。
+
+
+## 0.1.13
+
+- 手机号验证码登录改用 Agent2API `login.webview-capture.v1` 内置窗口方案：在桌面应用内嵌窗口中打开 Phanthy 官方登录页 `https://code.phanthy.com/login`，不跳系统浏览器；用户在窗口内输入手机号、完成官网弹出的腾讯滑块、提交短信验证码，宿主按声明抓取 `phanthy_session` Cookie 后，插件用该会话走 OAuth 授权码 + PKCE（S256）换票并自动添加账号（`src/webview.rs` 新增，移除旧 `src/sms.rs` 与 `login.sms.send/verify` 路由）。
+- `wasm.json` 移除 `login.sms.v1`，新增 `login.webview-capture.v1` 与 `webview_capture` 规则（目标来源 `https://code.phanthy.com`，允许导航 `phanthy.com` / `captcha.qcloud.com`，仅抓取同站 `phanthy_session` Cookie，`stable_ms: 1500`，允许 HTTPS 弹窗）。
+- 登录方式顺序调整为：① 网页登录（OAuth 粘贴回调）② 手机号验证码登录（内置窗口）③ 粘贴 refresh_token / credentials.json；三种方式表单均带「客户端画像（协议）」下拉（默认 `macos-arm64`），手机号登录按所选画像建档。
+- 说明：Agent2API 宿主 `login.sms.v1` 只内置 Geetest / Alicom4 / Aliyun 滑块，Phanthy 官网强制腾讯 TCaptcha，插件无法在 SMS 表单内直接渲染腾讯滑块；本版采用宿主官方插件同款内置窗口抓登录，窗口内直接弹出官网真实腾讯滑块。插件仍不绕过任何验证码，也不自行发短信。
+- 新增 `tests/webview-mock.mjs` / `tests/webview.mjs` 覆盖方式顺序、画像默认与选择、内置窗口启动、外部模式拒绝、未知画像拒绝、来源校验、缺失会话 Cookie、自动换票入账、回调不可重放与取消清理；`tests/host.mjs` / `tests/e2e.mjs` 同步更新，全部通过。
+
+## 0.1.12
+
+- 新增 `login.sms.v1` 手机号验证码登录方式（`methodIndex: 2`，仅 +86 中国大陆 11 位手机号、6 位验证码，默认 `macos-arm64` 画像），`metadata.login_methods` 与 `auth.methods` 同步声明。
+- 官网发短信强制要求腾讯滑块，而宿主短信 UI 仅内置 Geetest / Alicom4 / Aliyun；实现采用动态 `external` 挑战跳转官方登录页 `https://code.phanthy.com/login` 完成滑块与获取验证码，用户回到插件再点一次“获取验证码”后进入 `await_code`，提交验证码后自动执行：
+  1. 解析官网最新登录页 SSR 表单中的 Next.js Server Action 标识与 `$ACTION_KEY`，动态构造 multipart 请求提交 `phoneLoginAction`（不再硬编码 action ID / hash）；
+  2. 收集官网 `Set-Cookie`（`phanthy_vid` / `phanthy_vsid` / `phanthy_session` 等）获取网页登录会话；
+  3. 以该会话调用 `/oauth/authorize`（PKCE S256，跟随同源相对跳转），提取 `code` 与 `state` 校验；
+  4. 复用 OAuth `authorization_code` 换票与资料拉取逻辑，返回标准化的账号对象，交由宿主持久化；登录成功后清理短信状态。
+- 官网返回 `{"error":"验证码无效或已过期。"}` 等错误时原样返回宿主并恢复 `await_code`（保留尝试次数，可继续重试）；重发验证码会重新进入外部滑块挑战；手机号变化或流程过期自动开启新流程。
+- 真实官网实测手机号错误验证码路径已通过（解析当前登录页并收到官网 `400 验证码无效或已过期。`）；本地 mock 端到端覆盖 `send` 外部挑战、二次获取、错误验证码恢复、正确验证码自动换票入账、重发与状态清理；`host.mjs` / `sms.mjs` / `e2e.mjs` 全量通过。
+
+## 0.1.11
+
+- 所有宿主对话请求的 `system` 统一替换为官方 `phanthy-codeo 0.2.22` system 模板（取自官方抓包，单个 block，由 `normalize_system` 补 `cache_control: {"type":"ephemeral"}`）；Claude Code、Codex、DeepSeek Harness、ZCode 等宿主原有的 `system` 和身份提示不再进入上游。
+- 模板动态填充模型名/模型 ID、工作目录、是否 git 仓库、Platform、Today's date；环境信息支持 `Primary working directory` / `Working directory` / `Current working directory` / `cwd` / `<cwd>`、`Is a git repository` / `Is directory a git repository`、`Platform` / `OS` / `<platform>`、`Today's date ...` / `Current date:` 等格式，缺失时回落到 `/`、`no`、运行平台与北京时间日期。
+- 新增 `src/official.rs` 与 `src/official_system.txt`；模板渲染结果与官方抓包逐字节一致（9448 字符、SHA-256 一致）。
+- 环境解析增加中文等非 ASCII 行安全保护，避免按字节切分 panic；补充 Claude Code / Codex 风格环境、中文输入、模板注入单测，以及全宿主 system 模板与 ZCode 环境字段 E2E 断言。
+- 说明：本版仅统一 `system` 层；`tools` 名称/schema 映射与 ZCode 消息层 `.zcode` 路径/注入模板清理留待后续版本。
 
 ## 0.1.10
 

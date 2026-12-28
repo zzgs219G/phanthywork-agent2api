@@ -63,6 +63,20 @@ pub fn methods(locale: &str) -> Value {
             "适合云端或远程网关：不依赖宿主浏览器通道。",
         ),
     };
+    let (phone_label, phone_hint) = match locale {
+        "en" => (
+            "Sign in with phone",
+            "Opens the official Phanthy login page in the desktop app built-in window (not your external browser). Enter your phone number, complete the Tencent slider captcha and SMS code there to add the account automatically.",
+        ),
+        "zh-Hant" => (
+            "手機驗證碼登入",
+            "點擊後會在桌面應用內建視窗開啟 Phanthy 官方登入頁（不跳系統瀏覽器），在視窗內完成手機號、騰訊滑塊與簡訊驗證碼後自動新增帳號。",
+        ),
+        _ => (
+            "手机号验证码登录",
+            "点击后在桌面应用内置窗口打开 Phanthy 官方登录页（不跳系统浏览器），在窗口内输入手机号，弹出腾讯滑块完成滑动，再输入短信验证码即可自动添加账号。",
+        ),
+    };
     json!({ "methods": [
         {
             "methodIndex": 0, "type": "oauth", "label": login_label,
@@ -76,7 +90,18 @@ pub fn methods(locale: &str) -> Value {
             "instructions": login_hint
         },
         {
-            "methodIndex": 1, "type": "api", "label": token_label,
+            "methodIndex": 1, "type": "oauth", "label": phone_label,
+            "prompts": [
+                { "key": "name", "type": "text", "label": "备注名", "optional": true },
+                crate::profile::select_prompt(locale)
+            ],
+            "browserMode": "plugin", "embeddedOnly": true, "desktopOnly": true,
+            "manualCallback": false, "callbackInput": "url", "validatesCallback": true,
+            "captureCallback": false,
+            "instructions": phone_hint
+        },
+        {
+            "methodIndex": 2, "type": "api", "label": token_label,
             "prompts": [
                 { "key": "refreshToken", "type": "text", "label": token_placeholder, "optional": false },
                 crate::profile::select_prompt(locale)

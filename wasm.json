@@ -11,6 +11,7 @@
     "protocol.convert.v1",
     "login.forms.v1",
     "login.callback.v1",
+    "login.webview-capture.v1",
     "random.v1",
     "runtime.platform.v1",
     "runtime.architecture.v1",
@@ -22,6 +23,22 @@
   "origins": [
     "https://code.phanthy.com"
   ],
+  "webview_capture": {
+    "version": 1,
+    "rules": [
+      {
+        "method": 1,
+        "target_origins": ["https://code.phanthy.com"],
+        "allowed_hosts": ["phanthy.com", "captcha.qcloud.com"],
+        "cookie_domains": ["phanthy.com", "code.phanthy.com"],
+        "cookie_names": ["phanthy_session"],
+        "cookie_all_paths": true,
+        "required_cookies": ["phanthy_session"],
+        "stable_ms": 1500,
+        "allow_https_popups": true
+      }
+    ]
+  },
   "memory_mib": 128,
   "concurrency": 4
 }

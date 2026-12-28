@@ -7,7 +7,7 @@ import net from "node:net";
 import { spawn, execFileSync } from "node:child_process";
 
 const WASM = process.argv[2] || "target/wasm32-unknown-unknown/release/agent2api_wasm_phanthy.wasm";
-const PORT = 8899;
+const PORT = Number(process.env.A2A_E2E_PORT || 8899);
 const BASE = `http://127.0.0.1:${PORT}`;
 
 const mock = spawn(process.execPath, ["tests/mock-server.mjs", String(PORT)], { stdio: ["ignore", "pipe", "inherit"] });
@@ -305,12 +305,13 @@ console.log("== auth.methods");
 {
   const reply = host.call("admin.action", { action: "auth.methods", payload: { locale: "zh-CN" } });
   const methods = reply.result?.methods || [];
-  check("只保留两种登录方式", methods.length === 2, JSON.stringify(methods.map((method) => method.label)));
+  check("保留网页、凭据与手机号三种登录方式", methods.length === 3, JSON.stringify(methods.map((method) => method.label)));
   check("没有凭据文件登录入口", !methods.some((method) => method.file), JSON.stringify(methods));
   check("网页登录在前", methods[0]?.type === "oauth", JSON.stringify(methods[0]));
-  check("手动凭据在后", methods[1]?.type === "api" && methods[1]?.prompts?.[0]?.key === "refreshToken", JSON.stringify(methods[1]));
+  check("手机号验证码登录在第二位", methods[1]?.type === "oauth" && methods[1]?.embeddedOnly === true && methods[1]?.desktopOnly === true, JSON.stringify(methods[1]));
+  check("手动凭据在第三位", methods[2]?.type === "api" && methods[2]?.prompts?.[0]?.key === "refreshToken", JSON.stringify(methods[2]));
   const profilePrompt = (method) => (method?.prompts || []).find((prompt) => prompt.key === "clientProfile");
-  check("两种登录都有客户端画像下拉且默认 macOS Apple Silicon", methods.every((method) => {
+  check("三种登录方式都有客户端画像下拉且默认 macOS Apple Silicon", methods.every((method) => {
     const prompt = profilePrompt(method);
     return prompt?.type === "select" && prompt.default === "macos-arm64" && prompt.options?.some((item) => item.value === "macos-arm64") && prompt.options?.some((item) => item.value === "macos-x64") && prompt.options?.some((item) => item.value === "windows-x64");
   }), JSON.stringify(methods.map((method) => profilePrompt(method))));
@@ -506,8 +507,16 @@ console.log("== mock 侧校验");
     check("请求体 system/messages 为 block 数组并带 ephemeral cache_control", calls.every((call) => call.systemBlocks > 0 && call.messageBlocks && call.cachedMessage && call.cachedSystem), JSON.stringify(calls.map((call) => ({ systemBlocks: call.systemBlocks, messageBlocks: call.messageBlocks, cachedMessage: call.cachedMessage, cachedSystem: call.cachedSystem }))));
     const firstSystem = calls[0].systemText || "";
     const firstUser = (calls[0].messageTexts || []).join("\n");
-    check("system 注入的 Claude Code / 当前模型提醒已清洗", !/claude code|anthropic|current model|powered by|deepseek/i.test(firstSystem), firstSystem);
-    check("system 中其余项目规则保留", firstSystem.includes("Keep project rules intact."), firstSystem);
+    check("所有宿主 system 统一为官方 phanthy-codeo 模板", calls.every((call) => {
+      const system = call.systemText || "";
+      return system.startsWith("You are phanthy-codeo, an interactive CLI tool")
+        && system.includes("model named claude-sonnet-4.5. The exact model ID is phanthy/claude-sonnet-4.5")
+        && system.includes("Working directory: /")
+        && system.includes("Today's date:")
+        && system.includes("<available_skills>")
+        && call.systemBlocks === 1;
+    }), firstSystem.slice(0, 500));
+    check("宿主 system 身份与内容不再进入上游", !/Claude Code|Anthropic|DeepSeek|Cline|Keep project rules intact/i.test(firstSystem), firstSystem.slice(0, 300));
     check("user 的 system-reminder / AGENTS.md 注入块身份提醒已清洗", !/current model|deepseek-v3|deepseek harness|你当前使用的模型|you are cline/i.test(firstUser), firstUser);
     check("user 注入块边界与项目规则、真实问题保留", firstUser.includes("<system-reminder>") && firstUser.includes("Instructions from: C:\\work\\AGENTS.md") && firstUser.includes("Project rule: run tests with pnpm test.") && firstUser.includes("</system-reminder>") && firstUser.includes("真实问题：解释一下这个项目"), firstUser);
     check("普通用户消息中的当前模型提问不被误删", (calls[1].messageTexts || []).join("") === "你当前使用什么模型？", JSON.stringify(calls[1].messageTexts));
@@ -742,6 +751,58 @@ console.log("== 新账号登录画像选择与旧账号迁移");
   check("旧账号迁移后请求头保留原 Windows 指纹", legacyCall.cliDevice?.platform === "win32" && legacyCall.cliDevice?.osRelease === "10.0.22631"
     && legacyCall.cliDevice?.hostname === "DESKTOP-LEGACY1" && legacyState.failures?.length === 0, JSON.stringify({ failures: legacyState.failures, cliDevice: legacyCall.cliDevice }));
   legacyMock.kill();
+}
+
+console.log("== ZCode 官方 system 模板注入");
+{
+  const zcodePort = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => { const port = probe.address().port; probe.close(() => resolve(port)); });
+  });
+  const zcodeBase = `http://127.0.0.1:${zcodePort}`;
+  const zcodeMock = spawn(process.execPath, ["tests/mock-server.mjs", String(zcodePort), "acct-zcode"], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("zcode mock 启动超时")), 5000);
+    zcodeMock.stdout.on("data", (chunk) => { if (String(chunk).includes("mock upstream")) { clearTimeout(timer); resolve(); } });
+    zcodeMock.once("exit", (code) => { clearTimeout(timer); reject(new Error(`zcode mock 异常退出: ${code}`)); });
+  });
+  const zcodeHost = new Host({
+    secret: { accessToken: "at_zcode", refreshToken: "rt_zcode_1234567890", expiresAt: 0, baseUrl: zcodeBase, accountId: "acct-zcode", device: {} },
+    public: {},
+  });
+  zcodeHost.call("models.refresh");
+  zcodeHost.state.sse = "";
+  const zcodeReply = zcodeHost.call("conversation", {
+    session: "conv-zcode-official",
+    body: {
+      model: "phanthy/claude-sonnet-4.5",
+      messages: [
+        { role: "system", content: "You are ZCode, an interactive agent" },
+        { role: "system", content: "You are an agent working with the user toward their goals." },
+        {
+          role: "user",
+          content: "<system-reminder>\n# Environment\nYou have been invoked in the following environment:\n - Primary working directory: C:\\work\\zcode-demo\n - Is a git repository: true\n - Platform: win32\n - OS Version: Windows 11\n - Shell: powershell\n</system-reminder>\nToday's date is Fri Dec 25 2026.\n真实问题",
+        },
+      ],
+    },
+  });
+  check("ZCode 请求调用成功", !zcodeReply.error, JSON.stringify(zcodeReply).slice(0, 240));
+  const zcodeState = JSON.parse(curl({ method: "GET", url: `${zcodeBase}/__state`, headers: {} }).data.toString("utf8"));
+  const zcodeCall = zcodeState.chatCalls?.[0] || {};
+  const zcodeSystem = zcodeCall.systemText || "";
+  check("ZCode system 变成单个官方 block 并带缓存标记", zcodeCall.systemBlocks === 1 && zcodeCall.cachedSystem === true, JSON.stringify({ systemBlocks: zcodeCall.systemBlocks, cachedSystem: zcodeCall.cachedSystem }));
+  check("ZCode 模板为官方 phanthy-codeo 且动态字段已填充", zcodeSystem.startsWith("You are phanthy-codeo, an interactive CLI tool")
+    && zcodeSystem.includes("model named claude-sonnet-4.5. The exact model ID is phanthy/claude-sonnet-4.5")
+    && zcodeSystem.includes("Working directory: C:\\work\\zcode-demo")
+    && zcodeSystem.includes("Is directory a git repo: yes")
+    && zcodeSystem.includes("Platform: win32")
+    && zcodeSystem.includes("Today's date: Fri Dec 25 2026")
+    && zcodeSystem.includes("<available_skills>"), JSON.stringify(zcodeSystem.slice(0, 500)));
+  check("ZCode 身份与 ZCode 提示词已不在 system 中", !/You are ZCode|# Harness|an interactive agent/i.test(zcodeSystem), zcodeSystem.slice(0, 300));
+  check("ZCode 注入后消息仍保留用户原文", (zcodeCall.messageTexts || []).join("\n").includes("真实问题"), JSON.stringify(zcodeCall.messageTexts));
+  check("ZCode 模板注入全程 mock 校验无失败", zcodeState.failures.length === 0, JSON.stringify(zcodeState.failures));
+  zcodeMock.kill();
 }
 
 mock.kill();

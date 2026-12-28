@@ -123,6 +123,8 @@ console.log("== init / metadata");
   check("支持签到", meta?.capabilities?.checkin === true);
   check("支持网页登录", meta?.capabilities?.web_login === true);
   check("登录方式含 browser", meta?.login_methods?.some((m) => m.kind === "browser"));
+  check("登录方式含 sms 内置窗口", meta?.login_methods?.some((m) => m.kind === "sms" && m.label.includes("内置窗口")));
+  check("登录方式顺序为 browser/sms/token", meta?.login_methods?.map((m) => m.kind).join(",") === "browser,sms,token");
 }
 
 console.log("== auth.methods");
@@ -130,9 +132,14 @@ console.log("== auth.methods");
   const host = new Host();
   const reply = host.call("admin.action", { action: "auth.methods", provider: "phanthy", payload: { locale: "zh-CN" } });
   const methods = reply.result?.methods ?? [];
-  check("两种登录方式", methods.length === 2, String(methods.length));
+  check("三种登录方式", methods.length === 3, String(methods.length));
   check("默认粘贴完整回调地址", methods[0]?.callbackInput === "url");
   check("不声明托管回环", methods[0]?.loopbackTargets?.length === 0 && methods[0]?.captureCallback === false);
+  check("第二项手机号登录为内置窗口 OAuth", methods[1]?.methodIndex === 1 && methods[1]?.type === "oauth"
+    && methods[1]?.embeddedOnly === true && methods[1]?.desktopOnly === true && methods[1]?.browserMode === "plugin");
+  check("手机号登录带客户端画像", methods[1]?.prompts?.some((p) => p.key === "clientProfile" && p.default === "macos-arm64"));
+  check("第三项为粘贴 refresh_token", methods[2]?.methodIndex === 2 && methods[2]?.type === "api"
+    && methods[2]?.prompts?.some((p) => p.key === "refreshToken"), JSON.stringify(methods[2]));
 }
 
 console.log("== login.start");
